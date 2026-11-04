@@ -127,6 +127,9 @@ pub struct Meta {
     #[serde(default)]
     pub pipeline: PipelineInfo,
     pub cloud_allowed: bool,
+    /// Who writes the summary (D-012); absent means `[llm]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarizer: Option<crate::config::Summarizer>,
     #[serde(default)]
     pub webcam_used: bool,
     #[serde(default)]
@@ -166,6 +169,7 @@ impl Meta {
             audio_streams: AudioStreams::default(),
             pipeline: PipelineInfo::default(),
             cloud_allowed: true,
+            summarizer: None,
             webcam_used: false,
             errors: vec![],
             warnings: vec![],

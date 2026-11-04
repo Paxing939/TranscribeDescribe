@@ -300,7 +300,7 @@ mod tests {
     fn telegram_mic() {
         let m = rules().match_mic(&[proc(1, "Telegram.exe")], &[]).unwrap();
         assert_eq!(m.rule, "Telegram");
-        assert_eq!(m.start_debounce_sec, Some(10.0));
+        assert_eq!(m.start_debounce_sec, None);
     }
 
     #[test]

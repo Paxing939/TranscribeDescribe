@@ -2,6 +2,7 @@
   // F-102: settings window; on first run it is the wizard (F-103).
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { inTauri } from '../lib/api';
 
   type Form = Record<string, any>;
@@ -15,10 +16,10 @@
 
   const mock: Form = {
     callsDir: '~/Videos/Calls', userName: 'Илья', autostart: true, detectionEnabled: true, sourceWindow: true,
-    sourceMic: true, defaultMode: 'ask', obsPasswordMode: 'auto', obsExe: 'C:/Program Files/obs-studio/bin/64bit/obs64.exe',
+    sourceMic: true, defaultMode: 'ask', startDebounceSec: 30, obsPasswordMode: 'auto', obsExe: 'C:/Program Files/obs-studio/bin/64bit/obs64.exe',
     defaultRecordMode: 'audio', modelGpu: 'large-v3-turbo', modelCpu: 'medium', device: 'auto', language: 'ru',
     glossary: 'CI/CD, пайплайн', llmPreset: 'deepseek', llmBaseUrl: 'https://api.deepseek.com', llmModel: 'deepseek-flash',
-    allowCloud: true, hasLlmKey: false, useLocalFallback: false, autoApplyMin: 10, transliterate: false,
+    allowCloud: true, hasLlmKey: false, useLocalFallback: false, summarizerDefault: 'claude', autoApplyMin: 10, transliterate: false,
     overlayPosition: 'bottom-right', recordingPill: 'full', excludeFromCapture: true, remindConsent: false,
     minFreeGb: 5, deleteVideoAfterDays: 0, pipelineMode: 'local', firstRun: true,
   };
@@ -46,6 +47,10 @@
     try { checks = inTauri ? await invoke<Check[]>('settings_doctor') : [{ name: 'OBS', level: 'warn', detail: 'mock' }]; }
     catch (e) { msg = String(e); }
     finally { checking = false; }
+  }
+
+  async function close() {
+    if (inTauri) await getCurrentWindow().close();
   }
 
   function onPreset() {
@@ -87,6 +92,8 @@
           <option value="record_then_ask">записывать и спрашивать</option><option value="ignore">не реагировать</option>
         </select>
       </label>
+      <label>Предлагать запись через, сек (короткие кружки и голосовые не в счёт)
+        <input type="number" min="0" bind:value={f.startDebounceSec} /></label>
     </section>
 
     <section>
@@ -115,8 +122,16 @@
     </section>
 
     <section>
-      <h2>Саммари (LLM)</h2>
-      <label>Провайдер
+      <h2>Саммари</h2>
+      <label>По умолчанию в конце звонка
+        <select bind:value={f.summarizerDefault}>
+          <option value="claude">Claude Code (claude в терминале)</option>
+          <option value="cursor">Cursor (cursor-agent в терминале)</option>
+          <option value="llm">LLM ниже</option>
+        </select>
+      </label>
+      {#if f.summarizerDefault !== 'llm'}<p class="warn">Агент запускается в папке звонка и пишет summary.md. Это тоже облако: транскрипт уходит в {f.summarizerDefault === 'claude' ? 'Anthropic' : 'Cursor'}.</p>{/if}
+      <label>LLM
         <select bind:value={f.llmPreset} onchange={onPreset}>
           <option value="deepseek">DeepSeek (облако)</option><option value="ollama">Ollama (локально)</option>
           <option value="openai_compatible">OpenAI-совместимый сервер</option><option value="anthropic">Anthropic (облако)</option>
@@ -177,6 +192,7 @@
     <span class="spacer"></span>
     <button onclick={doctor} disabled={checking}>{checking ? 'Проверяю…' : 'Проверить систему'}</button>
     <button class="primary" onclick={save} disabled={saving}>Сохранить</button>
+    <button onclick={close}>Выйти</button>
   </div>
 {/if}
 

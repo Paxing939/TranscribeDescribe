@@ -74,6 +74,8 @@ pub struct Prompts {
     pub summary: String,
     pub chunk: String,
     pub reduce: String,
+    /// Task for a coding agent CLI in the call folder (D-012).
+    pub agent: String,
 }
 
 impl Prompts {
@@ -88,6 +90,7 @@ impl Prompts {
             summary: get("summary_ru.md", include_str!("../prompts/summary_ru.md")),
             chunk: get("chunk_ru.md", include_str!("../prompts/chunk_ru.md")),
             reduce: get("reduce_ru.md", include_str!("../prompts/reduce_ru.md")),
+            agent: get("agent_ru.md", include_str!("../prompts/agent_ru.md")),
         }
     }
 }

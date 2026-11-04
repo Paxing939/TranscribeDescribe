@@ -46,13 +46,24 @@ pub fn history_list(query: String) -> Result<Vec<Row>, String> {
         .map(|r| {
             let dir = PathBuf::from(&r.call_dir);
             let meta = Meta::load(&dir).ok();
-            let has_video = meta.as_ref().and_then(|m| m.files.video.as_ref()).is_some_and(|v| dir.join(v).is_file());
+            let has_video = meta
+                .as_ref()
+                .and_then(|m| m.files.video.as_ref())
+                .is_some_and(|v| dir.join(v).is_file());
             Row {
                 has_summary: dir.join("summary.md").is_file(),
                 has_video,
                 id: r.id,
                 call_dir: r.call_dir,
-                status: meta.as_ref().map(|m| serde_json::to_value(m.status).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()).unwrap_or(r.status),
+                status: meta
+                    .as_ref()
+                    .map(|m| {
+                        serde_json::to_value(m.status)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or(r.status),
                 title: meta.as_ref().and_then(|m| m.title.clone()).or(r.title),
                 app: r.app,
                 started_at: r.started_at,
@@ -82,14 +93,23 @@ pub fn history_action(id: String, action: String, value: Option<String>) -> Resu
         "open_summary" => open(&dir.join("summary.md")),
         "open_folder" => open(&dir),
         "rename" => {
-            let cfg = Config::load_default_location(&AppPaths::new()).map_err(|e| format!("{e:#}"))?;
+            let cfg =
+                Config::load_default_location(&AppPaths::new()).map_err(|e| format!("{e:#}"))?;
             let t = value.as_deref().map(str::trim).filter(|t| !t.is_empty());
             let new = apply_title(&dir, t, "user", &cfg.naming).map_err(|e| format!("{e:#}"))?;
             let mut row = row;
             row.call_dir = new.to_string_lossy().to_string();
             row.title = t.map(str::to_string);
-            db.upsert_call(&row, std::fs::read_to_string(new.join("transcript.md")).ok().as_deref(), std::fs::read_to_string(new.join("summary.md")).ok().as_deref())
-                .map_err(|e| format!("{e:#}"))
+            db.upsert_call(
+                &row,
+                std::fs::read_to_string(new.join("transcript.md"))
+                    .ok()
+                    .as_deref(),
+                std::fs::read_to_string(new.join("summary.md"))
+                    .ok()
+                    .as_deref(),
+            )
+            .map_err(|e| format!("{e:#}"))
         }
         "delete" => {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -99,11 +119,23 @@ pub fn history_action(id: String, action: String, value: Option<String>) -> Resu
             for f in ["transcript.json", "transcript.md", "summary.md"] {
                 let _ = std::fs::remove_file(dir.join(f));
             }
-            db.enqueue(&dir, JobKind::Process, &serde_json::json!({"auto_name": true})).map(|_| ()).map_err(|e| format!("{e:#}"))
+            db.enqueue(
+                &dir,
+                JobKind::Process,
+                &serde_json::json!({"auto_name": true}),
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
         }
         "resummarize" => {
             let _ = std::fs::remove_file(dir.join("summary.md"));
-            db.enqueue(&dir, JobKind::Summarize, &serde_json::json!({"auto_name": true})).map(|_| ()).map_err(|e| format!("{e:#}"))?;
+            db.enqueue(
+                &dir,
+                JobKind::Summarize,
+                &serde_json::json!({"auto_name": true}),
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))?;
             db.retry_now().map_err(|e| format!("{e:#}"))
         }
         other => Err(format!("неизвестное действие {other}")),

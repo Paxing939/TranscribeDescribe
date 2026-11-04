@@ -160,7 +160,13 @@ pub fn build_menu(app: &AppHandle, m: &MenuModel) -> tauri::Result<(Menu<Wry>, M
     )?;
     let history = MenuItem::with_id(app, "history", "История…", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Настройки…", true, None::<&str>)?;
-    let config_file = MenuItem::with_id(app, "open:config", "Открыть config.toml", true, None::<&str>)?;
+    let config_file = MenuItem::with_id(
+        app,
+        "open:config",
+        "Открыть config.toml",
+        true,
+        None::<&str>,
+    )?;
     let reload = MenuItem::with_id(app, "reload", "Перечитать настройки", true, None::<&str>)?;
     let doctor = MenuItem::with_id(app, "doctor", "Проверка системы", true, None::<&str>)?;
     let logs = MenuItem::with_id(app, "open:logs", "Логи", true, None::<&str>)?;

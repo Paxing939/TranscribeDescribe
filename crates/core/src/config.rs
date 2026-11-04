@@ -23,6 +23,7 @@ pub struct Config {
     pub worker: Worker,
     pub transcription: Transcription,
     pub llm: Llm,
+    pub agent: Agent,
     pub naming: Naming,
     pub overlay: Overlay,
     pub hotkeys: Hotkeys,
@@ -310,6 +311,62 @@ impl Llm {
             timeout_sec: f.timeout_sec.or(p.timeout_sec),
             keep_alive: f.keep_alive.or(p.keep_alive),
         })
+    }
+}
+
+/// Who writes the summary of a call (chosen in the naming dialog, D-012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Summarizer {
+    /// The provider from `[llm]`.
+    #[default]
+    Llm,
+    /// Claude Code CLI (`claude -p`).
+    Claude,
+    /// Cursor CLI (`cursor-agent -p`).
+    Cursor,
+}
+
+impl Summarizer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Summarizer::Llm => "llm",
+            Summarizer::Claude => "claude",
+            Summarizer::Cursor => "cursor",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Summarizer> {
+        match s {
+            "llm" => Some(Summarizer::Llm),
+            "claude" => Some(Summarizer::Claude),
+            "cursor" => Some(Summarizer::Cursor),
+            _ => None,
+        }
+    }
+}
+
+/// Summary by a coding agent CLI that runs in the call folder (D-012).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Agent {
+    /// Summarizer preselected in the naming dialog.
+    pub default: Summarizer,
+    pub claude_command: String,
+    pub claude_args: Vec<String>,
+    pub cursor_command: String,
+    pub cursor_args: Vec<String>,
+    pub timeout_min: f64,
+}
+
+impl Agent {
+    /// Command and arguments for an agent summarizer; `None` for `llm`.
+    pub fn command(&self, s: Summarizer) -> Option<(&str, &[String])> {
+        match s {
+            Summarizer::Llm => None,
+            Summarizer::Claude => Some((&self.claude_command, &self.claude_args)),
+            Summarizer::Cursor => Some((&self.cursor_command, &self.cursor_args)),
+        }
     }
 }
 

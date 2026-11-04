@@ -201,7 +201,11 @@ impl ObsClient {
     /// в записи видна только часть экрана. Вписываем источник в холст («Растянуть по размеру экрана»).
     pub(crate) async fn capture_misfits(&self, scene: &str) -> Result<Vec<(i64, String)>> {
         let c = &self.inner.client;
-        let video = c.config().video_settings().await.context("GetVideoSettings")?;
+        let video = c
+            .config()
+            .video_settings()
+            .await
+            .context("GetVideoSettings")?;
         let (w, h) = (video.base_width as f32, video.base_height as f32);
         let mut out = Vec::new();
         for it in c.scene_items().list(scene.into()).await? {
@@ -229,14 +233,21 @@ impl ObsClient {
         use obws::common::{Alignment, BoundsType};
         use obws::requests::scene_items::{Bounds, Position, SceneItemTransform, SetTransform};
         let c = &self.inner.client;
-        let video = c.config().video_settings().await.context("GetVideoSettings")?;
+        let video = c
+            .config()
+            .video_settings()
+            .await
+            .context("GetVideoSettings")?;
         for (id, name) in self.capture_misfits(scene).await? {
             c.scene_items()
                 .set_transform(SetTransform {
                     scene: scene.into(),
                     item_id: id,
                     transform: SceneItemTransform {
-                        position: Some(Position { x: Some(0.0), y: Some(0.0) }),
+                        position: Some(Position {
+                            x: Some(0.0),
+                            y: Some(0.0),
+                        }),
                         alignment: Some(Alignment::TOP | Alignment::LEFT),
                         bounds: Some(Bounds {
                             r#type: Some(BoundsType::ScaleInner),

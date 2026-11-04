@@ -167,6 +167,40 @@ pub fn run(paths: &AppPaths, cfg: Result<Config>, load_model: bool) -> Vec<Check
 
     // LLM.
     v.extend(rt.block_on(llm_checks(&cfg)));
+    v.extend(agent_checks(&cfg));
+    v
+}
+
+/// D-012: Claude Code / Cursor CLI for summaries. Only the default one is an error when missing.
+fn agent_checks(cfg: &Config) -> Vec<Check> {
+    use callscribe_core::config::Summarizer;
+    let mut v = Vec::new();
+    for s in [Summarizer::Claude, Summarizer::Cursor] {
+        let (command, _) = cfg.agent.command(s).unwrap();
+        let name = format!("саммари: {}", crate::agent::display_name(s));
+        let is_default = cfg.agent.default == s;
+        match crate::agent::resolve(command) {
+            Some(exe) => {
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.arg("--version");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let ver = cmd
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string())
+                    .unwrap_or_default();
+                v.push(ok(&name, format!("{} {ver}{}", exe.display(), if is_default { " (по умолчанию)" } else { "" })));
+            }
+            None => {
+                let msg = format!("«{command}» не найден — установи CLI или укажи путь в [agent]");
+                v.push(if is_default { err(&name, msg) } else { warn(&name, msg) });
+            }
+        }
+    }
     v
 }
 

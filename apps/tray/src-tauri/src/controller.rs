@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use callscribe_core::config::{DeleteShort, LlmProviderKind, RecordMode, RuleMode};
+use callscribe_core::config::{DeleteShort, LlmProviderKind, RecordMode, RuleMode, Summarizer};
 use callscribe_core::detection::detector::{Debouncer, SignalEvent, SilenceMonitor, Snapshot};
 use callscribe_core::detection::rules::{AppMatch, RuleSet};
 use callscribe_core::detection::state_machine::{
@@ -53,6 +53,10 @@ struct ActiveRec {
     obs_started: StartedRecording,
     paused_since: Option<(Instant, chrono::DateTime<chrono::FixedOffset>)>,
     paused_total: Duration,
+    /// Part of `paused_total` missing from the file (real OBS pauses; muted ones stay in it).
+    cut_total: Duration,
+    /// The current pause mutes these inputs: OBS cannot pause the Custom FFmpeg output.
+    muted: Option<Vec<String>>,
     pauses: Vec<Pause>,
     bookmarks: Vec<f64>,
     detected_by: Vec<String>,
@@ -61,8 +65,10 @@ struct ActiveRec {
 
 impl ActiveRec {
     fn elapsed_in_file(&self) -> f64 {
-        let mut d = self.began.elapsed().saturating_sub(self.paused_total);
-        if let Some((p, _)) = self.paused_since {
+        let mut d = self.began.elapsed().saturating_sub(self.cut_total);
+        if let Some((p, _)) = self.paused_since
+            && self.muted.is_none()
+        {
             d = d.saturating_sub(p.elapsed());
         }
         d.as_secs_f64()
@@ -74,6 +80,7 @@ struct PendingCall {
     file: PathBuf,
     rec_meta: RecInfo,
     deadline: Instant,
+    summarizer: Summarizer,
 }
 
 #[derive(Clone)]
@@ -337,7 +344,10 @@ impl Controller {
         }
 
         // OBS still not connected: explain why once (wrong password, server off).
-        if !self.obs_hint_shown && self.obs.client().is_none() && self.t0_obs.elapsed() > Duration::from_secs(15) {
+        if !self.obs_hint_shown
+            && self.obs.client().is_none()
+            && self.t0_obs.elapsed() > Duration::from_secs(15)
+        {
             self.obs_hint_shown = true;
             self.explain_obs_failure().await;
         }
@@ -540,7 +550,11 @@ impl Controller {
         {
             Ok(started) => {
                 if let Some(w) = &started.warning {
-                    self.error("Запись идёт с ограничением", w, &[("fix_obs", "Настроить OBS")]);
+                    self.error(
+                        "Запись идёт с ограничением",
+                        w,
+                        &[("fix_obs", "Настроить OBS")],
+                    );
                 }
                 let _ = client.set_levels_enabled(true).await;
                 let _ = self.db.set_recording_active(true);
@@ -560,6 +574,8 @@ impl Controller {
                     obs_started: started,
                     paused_since: None,
                     paused_total: Duration::ZERO,
+                    cut_total: Duration::ZERO,
+                    muted: None,
                     pauses: vec![],
                     bookmarks: vec![],
                     detected_by: if session.trigger == Trigger::Manual {
@@ -636,6 +652,11 @@ impl Controller {
             match c.stop_recording().await {
                 Ok(p) => file = Some(p),
                 Err(e) => tracing::error!("стоп записи: {e:#}"),
+            }
+            if let Some(m) = rec.muted.take()
+                && let Err(e) = c.unmute(&m).await
+            {
+                tracing::warn!("{e:#}");
             }
             if let Err(e) = c.restore(&rec.obs_started).await {
                 tracing::warn!("{e:#}");
@@ -721,31 +742,45 @@ impl Controller {
             // A second recording before the first was named: queue the first as is.
             self.finalize_pending(None);
         }
-        // «Не отправлять в облако» at the end of the call too (F-71): only when the summary would go to a cloud LLM.
-        let cloud = self.cfg.llm.provider != LlmProviderKind::None
-            && self.cfg.llm.allow_cloud
-            && llm::is_cloud_endpoint(&self.cfg.llm.primary());
-        let provider = self.cfg.llm.base_url.split("//").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("").to_string();
+        // Who writes the summary (D-012), plus «Не отправлять в облако» (F-71).
+        let summarizer = self.cfg.agent.default;
+        let mut options = Vec::new();
+        if self.cfg.llm.provider != LlmProviderKind::None {
+            options.push(json!({"id": "llm", "label": self.llm_label()}));
+        }
+        options.push(json!({"id": "claude", "label": "Claude Code"}));
+        options.push(json!({"id": "cursor", "label": "Cursor"}));
+        options.push(json!({"id": "none", "label": "Не отправлять в облако"}));
+        let selected = if info.cloud_allowed {
+            summarizer.as_str()
+        } else {
+            "none"
+        };
         self.overlays.show(
             "naming",
             "naming",
             json!({
                 "view": "naming", "deadlineMs": now_ms() + 60_000,
-                "showCloudToggle": cloud, "cloudAllowed": info.cloud_allowed, "provider": provider
+                "summarizers": options, "summarizer": selected
             }),
-            (380.0, if cloud { 146.0 } else { 120.0 }),
+            (
+                380.0,
+                120.0 + 8.0 + 17.0 + 22.0 * options.len().div_ceil(2) as f64 + 6.0,
+            ),
             true,
         );
         self.pending = Some(PendingCall {
             file,
             rec_meta: info,
             deadline,
+            summarizer,
         });
     }
 
     /// Create the call folder and queue processing (§4.1).
     fn finalize_pending(&mut self, title: Option<String>) {
         let Some(p) = self.pending.take() else { return };
+        let summarizer = p.summarizer;
         let i = p.rec_meta;
         let app = match &i.app {
             Some(a) => AppInfo {
@@ -790,6 +825,7 @@ impl Controller {
                 })
                 .collect();
             meta.webcam_used = i.webcam;
+            meta.summarizer = Some(summarizer);
             meta.status = match self.cfg.pipeline.mode {
                 callscribe_core::config::PipelineMode::RecordOnly => CallStatus::Recorded,
                 _ => CallStatus::Queued,
@@ -874,6 +910,8 @@ impl Controller {
             obs_started: StartedRecording::default(),
             paused_since: None,
             paused_total: Duration::ZERO,
+            cut_total: Duration::ZERO,
+            muted: None,
             pauses: vec![],
             bookmarks: vec![],
             detected_by: vec![],
@@ -888,6 +926,9 @@ impl Controller {
 
     async fn on_obs(&mut self, e: ObsEvent) {
         match e {
+            // Paused: levels are silence (muted inputs) or don't matter.
+            ObsEvent::Levels { .. }
+                if self.rec.as_ref().is_some_and(|r| r.paused_since.is_some()) => {}
             ObsEvent::Levels { mic_db, desktop_db } => {
                 self.mic_watchdog(mic_db, desktop_db);
                 if matches!(self.sm.state, State::Recording(_))
@@ -1021,27 +1062,44 @@ impl Controller {
         let Some(c) = self.obs.client() else { return };
         let Some(r) = self.rec.as_mut() else { return };
         if let Some((p, at)) = r.paused_since.take() {
-            if c.resume().await.is_ok() {
-                r.paused_total += p.elapsed();
-                r.pauses.push(Pause {
-                    at: at.to_rfc3339(),
-                    duration_sec: p.elapsed().as_secs_f64(),
-                });
-            } else {
-                r.paused_since = Some((p, at));
-            }
-        } else if c.pause().await.is_ok() {
-            // OBS 32 reports success but does not pause Hybrid MP4 recordings: verify.
-            if c.record_status().await.is_ok_and(|s| s.paused) {
-                if let Some(r) = self.rec.as_mut() {
-                    r.paused_since = Some((Instant::now(), local_now()));
+            let resumed = match &r.muted {
+                Some(m) => c.unmute(m).await,
+                None => c.resume().await,
+            };
+            match resumed {
+                Ok(()) => {
+                    r.paused_total += p.elapsed();
+                    if r.muted.take().is_none() {
+                        r.cut_total += p.elapsed();
+                    }
+                    r.pauses.push(Pause {
+                        at: at.to_rfc3339(),
+                        duration_sec: p.elapsed().as_secs_f64(),
+                    });
+                    self.silence.reset(self.now());
                 }
+                Err(e) => {
+                    tracing::warn!("снятие паузы: {e:#}");
+                    r.paused_since = Some((p, at));
+                }
+            }
+        } else {
+            // OBS accepts PauseRecord but does not pause outputs that can't pause
+            // (Custom FFmpeg in the audio profile, Hybrid MP4): verify, else mute the inputs.
+            let paused = c.pause().await.is_ok() && c.record_status().await.is_ok_and(|s| s.paused);
+            let muted = if paused {
+                Ok(None)
             } else {
-                self.error(
-                    "Пауза не сработала",
-                    "OBS не ставит на паузу запись в формате Hybrid MP4. Переключите формат записи на MKV (Настройки OBS → Вывод → Запись).",
-                    &[],
-                );
+                c.mute_capture().await.map(Some)
+            };
+            match muted {
+                Ok(muted) => {
+                    if let Some(r) = self.rec.as_mut() {
+                        r.paused_since = Some((Instant::now(), local_now()));
+                        r.muted = muted;
+                    }
+                }
+                Err(e) => self.error("Пауза не сработала", &format!("{e:#}"), &[]),
             }
         }
         self.show_pill();
@@ -1062,7 +1120,10 @@ impl Controller {
         }
         if self.remote_heard_secs >= 120 {
             self.mic_warned = true;
-            let dev = self.mic_device.clone().unwrap_or_else(|| "не удалось определить".into());
+            let dev = self
+                .mic_device
+                .clone()
+                .unwrap_or_else(|| "не удалось определить".into());
             self.error(
                 "OBS не слышит ваш микрофон",
                 &format!(
@@ -1081,14 +1142,21 @@ impl Controller {
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default();
-        let (report, warnings) =
-            callscribe_obs::describe_audio_devices(&devs, def.capture.as_deref(), def.render.as_deref());
+        let (report, warnings) = callscribe_obs::describe_audio_devices(
+            &devs,
+            def.capture.as_deref(),
+            def.render.as_deref(),
+        );
         for r in &report {
             tracing::info!("звук OBS: {r}");
         }
         if !warnings.is_empty() && !self.device_warned {
             self.device_warned = true;
-            self.error("Проверьте микрофон в OBS", &warnings.join("\n"), &[("logs", "Открыть логи")]);
+            self.error(
+                "Проверьте микрофон в OBS",
+                &warnings.join("\n"),
+                &[("logs", "Открыть логи")],
+            );
         }
         report.into_iter().find(|r| r.contains("(микрофон)"))
     }
@@ -1128,13 +1196,18 @@ impl Controller {
             return;
         };
         if self.rec.is_some() {
-            self.error("Идёт запись", "Настроить OBS можно после остановки записи.", &[]);
+            self.error(
+                "Идёт запись",
+                "Настроить OBS можно после остановки записи.",
+                &[],
+            );
             return;
         }
         match c.fix_settings(&self.cfg.obs).await {
             Ok(changes) => {
                 let rest = c.check_settings(&self.cfg.obs).await;
-                let mut msg: Vec<String> = changes.iter().take(6).map(|s| format!("• {s}")).collect();
+                let mut msg: Vec<String> =
+                    changes.iter().take(6).map(|s| format!("• {s}")).collect();
                 if changes.is_empty() {
                     msg.push("Менять ничего не пришлось.".into());
                 }
@@ -1144,7 +1217,11 @@ impl Controller {
                 tracing::info!("OBS настроен: {changes:?}; осталось: {rest:?}");
                 self.overlays_info("OBS настроен", &msg.join("\n"));
             }
-            Err(e) => self.error("Не удалось настроить OBS", &format!("{e:#}"), &[("logs", "Открыть логи")]),
+            Err(e) => self.error(
+                "Не удалось настроить OBS",
+                &format!("{e:#}"),
+                &[("logs", "Открыть логи")],
+            ),
         }
     }
 
@@ -1232,10 +1309,17 @@ impl Controller {
                 self.silence.reset(self.now());
                 self.dispatch(Event::UserContinue).await
             }
-            ("naming", "cloud") => {
+            ("naming", "summarizer") => {
                 if let Some(p) = self.pending.as_mut() {
-                    p.rec_meta.cloud_allowed = value["allowed"].as_bool().unwrap_or(true);
-                    tracing::info!("облако для звонка: {}", p.rec_meta.cloud_allowed);
+                    let v = value["value"].as_str().unwrap_or("");
+                    match Summarizer::parse(v) {
+                        Some(s) => {
+                            p.summarizer = s;
+                            p.rec_meta.cloud_allowed = true;
+                        }
+                        None => p.rec_meta.cloud_allowed = false,
+                    }
+                    tracing::info!("саммари для звонка: {v}");
                 }
             }
             ("naming", "submit") => {
@@ -1343,7 +1427,10 @@ impl Controller {
         if self.cfg.pipeline.mode != callscribe_core::config::PipelineMode::Remote {
             return;
         }
-        if self.last_remote_check.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        if self
+            .last_remote_check
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+        {
             return;
         }
         self.last_remote_check = Some(Instant::now());
@@ -1361,7 +1448,11 @@ impl Controller {
                 }
                 for dir in rep.failed {
                     let _ = self.reindex_one(&dir);
-                    self.error("Обработка на другой машине упала", &dir.display().to_string(), &[("logs", "Открыть логи")]);
+                    self.error(
+                        "Обработка на другой машине упала",
+                        &dir.display().to_string(),
+                        &[("logs", "Открыть логи")],
+                    );
                 }
             }
             Err(e) => tracing::debug!("импорт результатов: {e:#}"),
@@ -1374,15 +1465,17 @@ impl Controller {
         let auto = (self.cfg.naming.auto_apply_after_min > 0.0)
             .then(|| Duration::from_secs_f64(self.cfg.naming.auto_apply_after_min * 60.0));
         let title = m.suggested_title.clone();
+        let has_summary = dir.join("summary.md").is_file();
+        let height = Self::done_height(title.as_deref().unwrap_or(""), has_summary);
         self.overlays.show(
             &label,
             "done",
             json!({
                 "view": "done", "title": title,
                 "autoApplyMs": auto.map(|d| now_ms() + d.as_millis() as u64),
-                "hasSummary": dir.join("summary.md").is_file()
+                "hasSummary": has_summary
             }),
-            (400.0, 120.0),
+            (400.0, height),
             false,
         );
         self.done.insert(
@@ -1482,10 +1575,47 @@ impl Controller {
 
     // ---------------------------------------------------------------- misc
 
+    /// Name of the `[llm]` summarizer for the naming dialog.
+    fn llm_label(&self) -> String {
+        let l = &self.cfg.llm;
+        if l.base_url.contains("deepseek.com") {
+            return "DeepSeek".into();
+        }
+        if l.provider == LlmProviderKind::Ollama {
+            return "Ollama (локально)".into();
+        }
+        let host = l
+            .base_url
+            .split("//")
+            .nth(1)
+            .unwrap_or("")
+            .split(['/', ':'])
+            .next()
+            .unwrap_or("");
+        if host.is_empty() {
+            "LLM".into()
+        } else {
+            host.to_string()
+        }
+    }
+
     /// Card height for a message: ~55 characters per line at 400 px.
     fn card_height(message: &str) -> f64 {
         let lines: usize = message.lines().map(|l| l.chars().count() / 55 + 1).sum();
         (100.0 + 19.0 * lines.clamp(1, 10) as f64).min(320.0)
+    }
+
+    /// "Done" card height (Done.svelte): the title wraps at ~40 characters per line at 400 px,
+    /// and with "Открыть саммари" the four buttons take two rows. Fits both the view and the edit mode.
+    fn done_height(title: &str, has_summary: bool) -> f64 {
+        let chars = "Готово: „“".chars().count() + title.chars().count();
+        let title_lines = (chars.div_ceil(40)).clamp(1, 4) as f64;
+        let rows = if has_summary { 2.0 } else { 1.0 };
+        // padding + border 26, title 20/line, gaps 8, button row 28 (+6 between rows), hint 17.
+        let view = 26.0 + 20.0 * title_lines + 8.0 + 28.0 * rows + 6.0 * (rows - 1.0) + 8.0 + 17.0;
+        // label 17, input 30, buttons 28.
+        let edit = 26.0 + 20.0 * title_lines + 8.0 + 17.0 + 8.0 + 30.0 + 8.0 + 28.0;
+        view.max(edit) + 6.0
     }
 
     fn error(&mut self, title: &str, message: &str, actions: &[(&str, &str)]) {
@@ -1532,7 +1662,11 @@ impl Controller {
                 if obs_changed && self.rec.is_none() {
                     tracing::info!("настройки OBS изменились — переподключаюсь");
                     self.obs.stop();
-                    self.obs = Supervisor::spawn(self.cfg.obs.clone(), obs_secret(&self.cfg), Duration::from_secs(30));
+                    self.obs = Supervisor::spawn(
+                        self.cfg.obs.clone(),
+                        obs_secret(&self.cfg),
+                        Duration::from_secs(30),
+                    );
                     self.adopted_checked = false;
                     self.obs_hint_shown = false;
                     self.t0_obs = Instant::now();

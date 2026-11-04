@@ -119,7 +119,7 @@ mod tests {
             RuleMode::Auto,
         )
         .unwrap();
-        assert!(out.contains("# не реагировать на голосовые сообщения"));
+        assert!(out.contains("# окна и процессы встреч (F-11)"));
         let c = Config::from_toml_str(&out).unwrap();
         let tg = c
             .detection

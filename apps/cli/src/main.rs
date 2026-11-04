@@ -1,5 +1,6 @@
 //! `callscribe.exe` — CLI and worker process (F-130, §4.1).
 
+mod agent;
 mod doctor;
 mod obs_setup;
 mod remote;
@@ -13,6 +14,7 @@ use callscribe_core::pipeline::ingest::{self, NewCall};
 use callscribe_core::pipeline::meta::{AppInfo, CallStatus, Meta};
 use callscribe_core::pipeline::naming::slug;
 use callscribe_core::storage::{Db, JobKind};
+use callscribe_core::config::Summarizer;
 use callscribe_core::{AppPaths, Config};
 use clap::{Parser, Subcommand};
 
@@ -27,6 +29,10 @@ use crate::worker::{JobOptions, Worker};
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
+}
+
+fn parse_summarizer(s: &str) -> Result<Summarizer, String> {
+    Summarizer::parse(s).ok_or_else(|| format!("ожидалось llm | claude | cursor, получено «{s}»"))
 }
 
 #[derive(Subcommand)]
@@ -50,9 +56,17 @@ enum Cmd {
         /// Только поставить в очередь, не обрабатывать сейчас.
         #[arg(long)]
         enqueue_only: bool,
+        /// Кто пишет саммари: llm | claude | cursor (D-012).
+        #[arg(long, value_parser = parse_summarizer)]
+        summarizer: Option<Summarizer>,
     },
     /// Пересоздать саммари звонка.
-    Resummarize { call_dir: PathBuf },
+    Resummarize {
+        call_dir: PathBuf,
+        /// Кто пишет саммари: llm | claude | cursor (D-012).
+        #[arg(long, value_parser = parse_summarizer)]
+        summarizer: Option<Summarizer>,
+    },
     /// Проверить OBS, ffmpeg, GPU, модель, LLM, место на диске.
     Doctor {
         #[arg(long)]
@@ -246,13 +260,17 @@ fn real_main() -> Result<()> {
             let cfg = Config::load_default_location(&paths)?;
             Worker::new(paths, cfg)?.run_queue()
         }
-        Cmd::Resummarize { call_dir } => {
+        Cmd::Resummarize { call_dir, summarizer } => {
             let cfg = Config::load_default_location(&paths)?;
             let dir = call_dir
                 .canonicalize()
                 .with_context(|| format!("нет папки {}", call_dir.display()))?;
             let dir = strip_verbatim(&dir);
-            Meta::load(&dir)?;
+            let mut m = Meta::load(&dir)?;
+            if summarizer.is_some() {
+                m.summarizer = summarizer;
+                m.save(&dir)?;
+            }
             let w = Worker::new(paths, cfg)?;
             let auto_name = Meta::load(&dir)?.status != CallStatus::AwaitingName;
             w.db.enqueue(
@@ -274,6 +292,7 @@ fn real_main() -> Result<()> {
             no_cloud,
             keep_source,
             enqueue_only,
+            summarizer,
         } => {
             let cfg = Config::load_default_location(&paths)?;
             let path = strip_verbatim(
@@ -289,6 +308,9 @@ fn real_main() -> Result<()> {
                 }
                 if no_cloud {
                     m.cloud_allowed = false;
+                }
+                if summarizer.is_some() {
+                    m.summarizer = summarizer;
                 }
                 m.save(&path)?;
                 path
@@ -317,6 +339,11 @@ fn real_main() -> Result<()> {
                         cloud_allowed: !no_cloud,
                     },
                 )?;
+                if summarizer.is_some() {
+                    let mut m = Meta::load(&dir)?;
+                    m.summarizer = summarizer;
+                    m.save(&dir)?;
+                }
                 dir
             };
             let w = Worker::new(paths, cfg)?;

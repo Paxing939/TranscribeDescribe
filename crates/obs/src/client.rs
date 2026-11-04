@@ -84,8 +84,19 @@ pub struct AudioDevice {
 /// Virtual / loopback devices that are almost never the microphone you talk into.
 pub fn is_virtual_device(name: &str) -> bool {
     const MARKERS: &[&str] = &[
-        "virtual", "oculus", "steam streaming", "vb-audio", "cable", "voicemeeter", "obs-", "nvidia virtual",
-        "loopback", "stereo mix", "стерео микшер", "wave link", "sonar",
+        "virtual",
+        "oculus",
+        "steam streaming",
+        "vb-audio",
+        "cable",
+        "voicemeeter",
+        "obs-",
+        "nvidia virtual",
+        "loopback",
+        "stereo mix",
+        "стерео микшер",
+        "wave link",
+        "sonar",
     ];
     let n = name.to_lowercase();
     MARKERS.iter().any(|m| n.contains(m))
@@ -101,16 +112,28 @@ pub fn describe_audio_devices(
     let mut report = Vec::new();
     let mut warnings = Vec::new();
     for d in devs {
-        let what = if d.role == "mic" { "микрофон" } else { "звук системы" };
+        let what = if d.role == "mic" {
+            "микрофон"
+        } else {
+            "звук системы"
+        };
         let actual = if d.is_default {
-            if d.role == "mic" { default_capture } else { default_render }.map(|s| format!("{s} (устройство Windows по умолчанию)"))
+            if d.role == "mic" {
+                default_capture
+            } else {
+                default_render
+            }
+            .map(|s| format!("{s} (устройство Windows по умолчанию)"))
         } else {
             d.label.clone()
         };
         match &actual {
             Some(a) => report.push(format!("«{}» ({what}): {a}", d.input)),
             None => {
-                report.push(format!("«{}» ({what}): устройство не найдено ({})", d.input, d.device_id));
+                report.push(format!(
+                    "«{}» ({what}): устройство не найдено ({})",
+                    d.input, d.device_id
+                ));
                 warnings.push(format!(
                     "Устройство источника «{}» не найдено — возможно, оно отключено. Выберите его в OBS: Настройки → Аудио.",
                     d.input
@@ -627,6 +650,44 @@ impl ObsClient {
             .context("ResumeRecord")
     }
 
+    /// Пауза для вывода, который OBS не умеет ставить на паузу (Custom FFmpeg → MKA):
+    /// глушит микрофон и звук системы. Возвращает заглушенные нами входы для [`Self::unmute`].
+    pub async fn mute_capture(&self) -> Result<Vec<String>> {
+        let c = &self.inner.client;
+        let inputs = self.special_inputs().await?;
+        let mut muted = vec![];
+        for name in [inputs.mic, inputs.desktop].into_iter().flatten() {
+            if c.inputs()
+                .muted(name.as_str().into())
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Err(e) = c.inputs().set_muted(name.as_str().into(), true).await {
+                let _ = self.unmute(&muted).await;
+                return Err(e).with_context(|| format!("SetInputMute «{name}»"));
+            }
+            muted.push(name);
+        }
+        if muted.is_empty() {
+            bail!("не найдены входы микрофона и звука системы, которые можно заглушить");
+        }
+        Ok(muted)
+    }
+
+    pub async fn unmute(&self, inputs: &[String]) -> Result<()> {
+        for name in inputs {
+            self.inner
+                .client
+                .inputs()
+                .set_muted(name.as_str().into(), false)
+                .await
+                .with_context(|| format!("SetInputMute «{name}»"))?;
+        }
+        Ok(())
+    }
+
     /// Входы микрофона и звука системы с учётом `mic_input` / `desktop_input`.
     pub async fn special_inputs(&self) -> Result<Inputs> {
         resolve_inputs(&self.inner.client, &self.inner.cfg).await
@@ -645,13 +706,20 @@ impl ObsClient {
                 .settings::<serde_json::Value>(name.as_str().into())
                 .await
                 .with_context(|| format!("GetInputSettings «{name}»"))?;
-            let id = settings.settings["device_id"].as_str().unwrap_or("default").to_string();
+            let id = settings.settings["device_id"]
+                .as_str()
+                .unwrap_or("default")
+                .to_string();
             let label = c
                 .inputs()
                 .properties_list_property_items(name.as_str().into(), "device_id")
                 .await
                 .ok()
-                .and_then(|items| items.into_iter().find(|i| i.value.as_str() == Some(id.as_str())))
+                .and_then(|items| {
+                    items
+                        .into_iter()
+                        .find(|i| i.value.as_str() == Some(id.as_str()))
+                })
                 .map(|i| i.name);
             out.push(AudioDevice {
                 role,

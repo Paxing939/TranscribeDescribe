@@ -7,7 +7,7 @@ autostart = true
 [detection]
 enabled = true
 poll_interval_sec = 2
-start_debounce_sec = 3
+start_debounce_sec = 30            # предлагать запись, когда сигнал держится столько секунд (кружки и голосовые короче)
 end_debounce_sec = 10
 silence_timeout_sec = 180
 silence_threshold_db = -50
@@ -59,7 +59,6 @@ mode = "ask"
 name = "Telegram"
 process = ["Telegram.exe", "*TelegramDesktop*", "telegram-desktop", "telegram"]
 mode = "ask"
-start_debounce_sec = 10             # не реагировать на голосовые сообщения
 
 [[detection.rules]]
 name = "Discord"
@@ -185,6 +184,16 @@ keep_alive = 0                      # Ollama: выгрузить модель и
 #   extra_body = { thinking = { type = "disabled" } }
 #   context_tokens = 131072           # у модели 1M; 128K хватает на многочасовой звонок
 #   local_fallback = { provider = "ollama", base_url = "http://127.0.0.1:11434", model = "qwen2.5:7b" }
+
+# Саммари через агента в терминале (D-012): CallScribe запускает CLI в папке звонка,
+# агент читает transcript.md и пишет summary.md. Это тоже облако (Anthropic / Cursor).
+[agent]
+default = "claude"                  # что выбрано в окне названия: llm | claude | cursor
+claude_command = "claude"           # имя в PATH или полный путь
+claude_args = ["-p", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Write,Edit,Glob,Grep", "--no-session-persistence", "--output-format", "text"]
+cursor_command = "cursor-agent"
+cursor_args = ["-p", "--force", "--output-format", "text"]
+timeout_min = 20
 
 [naming]
 template = "{date}_{time}_{app}_{title}"

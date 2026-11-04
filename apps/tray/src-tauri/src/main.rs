@@ -3,9 +3,9 @@
 
 mod controller;
 mod history;
-mod settings;
 mod overlays;
 mod secrets;
+mod settings;
 mod spawn;
 mod tray_ui;
 
@@ -124,7 +124,15 @@ fn main() {
         )
         .manage(Tx(tx.clone()))
         .manage(settings::FirstRun(first_run))
-        .invoke_handler(tauri::generate_handler![view_data, ui_action, history::history_list, history::history_action, settings::settings_get, settings::settings_save, settings::settings_doctor])
+        .invoke_handler(tauri::generate_handler![
+            view_data,
+            ui_action,
+            history::history_list,
+            history::history_action,
+            settings::settings_get,
+            settings::settings_save,
+            settings::settings_doctor
+        ])
         .setup(move |app| {
             let handle = app.handle().clone();
             let _ = controller::ensure_dirs(&cfg);

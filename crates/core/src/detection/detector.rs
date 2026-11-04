@@ -83,7 +83,10 @@ impl Debouncer {
                 out.push(SignalEvent::Returned);
             }
             let since = *self.present_since.get_or_insert(now);
-            let need = app.start_debounce_sec.unwrap_or(self.start_debounce_sec);
+            // The global value is a floor (short Telegram video notes); a rule can only raise it.
+            let need = app
+                .start_debounce_sec
+                .map_or(self.start_debounce_sec, |s| s.max(self.start_debounce_sec));
             if now - since >= need {
                 self.active = true;
                 out.push(SignalEvent::Started {

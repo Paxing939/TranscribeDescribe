@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use callscribe_core::config::{DeleteShort, Device, LlmProviderKind, PipelineMode};
+use callscribe_core::config::{DeleteShort, Device, LlmProviderKind, PipelineMode, Summarizer};
 use callscribe_core::llm::{self, LlmError, LlmProvider};
 use callscribe_core::pipeline::export::{self, Header, SummaryHeader};
 use callscribe_core::pipeline::finalize::apply_title;
@@ -17,6 +17,7 @@ use callscribe_core::{AppPaths, Config, models};
 use callscribe_media::Ffmpeg;
 use serde::{Deserialize, Serialize};
 
+use crate::agent;
 use crate::secrets::Keyring;
 
 /// Per-job options stored in the queue as JSON.
@@ -642,9 +643,26 @@ impl Worker {
 
         let already = meta.pipeline.llm.is_some() && dir.join("summary.md").is_file();
         if !already && job.kind == JobKind::Process || job.kind == JobKind::Summarize {
+            let by_agent = meta
+                .summarizer
+                .filter(|s| *s != Summarizer::Llm && meta.cloud_allowed);
             if utts.is_empty() {
                 meta.warnings
                     .push("пустой транскрипт — саммари не делалось".into());
+            } else if let Some(which) = by_agent {
+                meta.status = CallStatus::Summarizing;
+                meta.save(dir)?;
+                self.progress(job, &format!("саммари: {}", agent::display_name(which)), 88.0);
+                match self.run_agent_summary(which, &mut meta, dir, utts) {
+                    Ok(t) => llm_title = t,
+                    Err(e) => {
+                        meta.status = CallStatus::SummaryPending;
+                        meta.errors.push(format!("саммари: {e:#}"));
+                        meta.save(dir)?;
+                        self.index(dir)?;
+                        bail!("саммари: {e:#}");
+                    }
+                }
             } else {
                 match self.pick_llm(&meta)? {
                     None => {}
@@ -827,6 +845,42 @@ impl Worker {
             }
         };
         callscribe_core::pipeline::meta::write_text_atomic(&dir.join("summary.md"), &md)?;
+        meta.files.summary_md = Some("summary.md".into());
+        meta.save(dir)?;
+        Ok(title)
+    }
+
+    /// D-012: summary by Claude Code / Cursor CLI in the call folder; returns the title from `summary.md`.
+    fn run_agent_summary(
+        &self,
+        which: Summarizer,
+        meta: &mut Meta,
+        dir: &Path,
+        utts: &[Utterance],
+    ) -> Result<Option<String>> {
+        let marks: Vec<f64> = meta.bookmarks.iter().map(|b| b.at_sec).collect();
+        let ctx = summarize::Context {
+            app: meta.app.rule.clone(),
+            date: local_str(meta),
+            duration_sec: meta.duration_sec.unwrap_or(0.0),
+            window_title: meta.app.window_title.clone(),
+            user_name: self.cfg.general.user_name.clone(),
+            glossary: self.cfg.transcription.glossary.clone(),
+            language: self.cfg.general.language.clone(),
+            title_hint: (meta.title_source.as_deref() == Some("user"))
+                .then(|| meta.title.clone())
+                .flatten(),
+            bookmarks: summarize::bookmark_fragments(utts, &marks, 30.0),
+        };
+        let prompts = Prompts::load(self.cfg.prompts_dir().as_deref());
+        let task = summarize::render(&prompts.agent, &ctx, "", None);
+        let log_dir = self.paths.tmp_dir().join(&meta.id);
+        let title = agent::summarize(&self.cfg.agent, which, dir, &task, &log_dir)?;
+        meta.pipeline.llm = Some(LlmInfo {
+            provider: format!("{}_cli", which.as_str()),
+            model: String::new(),
+            chunks: 1,
+        });
         meta.files.summary_md = Some("summary.md".into());
         meta.save(dir)?;
         Ok(title)
