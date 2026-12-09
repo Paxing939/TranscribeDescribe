@@ -80,6 +80,24 @@ impl Overlays {
 
     /// Show (or replace) an overlay. `focus` only for windows with an input field (F-43).
     pub fn show(&self, label: &str, view: &str, payload: Value, size: (f64, f64), focus: bool) {
+        self.show_with(label, view, payload, size, focus, focus);
+    }
+
+    /// Like [`Self::show`], but takes keyboard focus only on a click: for windows
+    /// whose input field appears later (the "done" card's title edit).
+    pub fn show_focusable(&self, label: &str, view: &str, payload: Value, size: (f64, f64)) {
+        self.show_with(label, view, payload, size, false, true);
+    }
+
+    fn show_with(
+        &self,
+        label: &str,
+        view: &str,
+        payload: Value,
+        size: (f64, f64),
+        focused: bool,
+        focusable: bool,
+    ) {
         if let Some(w) = self.app.get_webview_window(label) {
             let _ = w.close();
         }
@@ -108,8 +126,8 @@ impl Overlays {
             .transparent(true)
             .always_on_top(true)
             .skip_taskbar(true)
-            .focused(focus)
-            .focusable(focus)
+            .focused(focused)
+            .focusable(focusable)
             .content_protected(exclude)
             .visible(true)
             .build();

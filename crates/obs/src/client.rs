@@ -26,6 +26,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LEVELS_PERIOD: Duration = Duration::from_secs(1);
 const STOP_EVENT_WAIT: Duration = Duration::from_secs(10);
 const PROFILE_SWITCH_WAIT: Duration = Duration::from_secs(15);
+/// How long OBS gets to bring the recording output up after `StartRecord`.
+const RECORD_START_WAIT: Duration = Duration::from_secs(5);
 const RESTORE_WAIT: Duration = Duration::from_secs(15);
 
 /// События клиента для трея и детектора.
@@ -149,6 +151,62 @@ pub fn describe_audio_devices(
         }
     }
     (report, warnings)
+}
+
+/// Выбор профиля для записи экрана.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScreenProfilePick {
+    /// Профиль, на который надо переключиться; `None` — остаться в текущем.
+    pub switch_to: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Профиль `audio_profile` пишет только звук (Custom FFmpeg → MKA), поэтому запись
+/// экрана в нём теряет видео. Если задан `main_profile` — он; иначе текущий, а если
+/// текущий — аудиопрофиль, то первый другой.
+pub(crate) fn pick_screen_profile(
+    current: &str,
+    profiles: &[String],
+    audio_profile: &str,
+    main_profile: &str,
+) -> ScreenProfilePick {
+    let mut pick = ScreenProfilePick::default();
+    if !main_profile.is_empty() {
+        if current == main_profile {
+            return pick;
+        }
+        if profiles.iter().any(|p| p == main_profile) {
+            pick.switch_to = Some(main_profile.to_owned());
+            return pick;
+        }
+        pick.warning = Some(format!(
+            "Профиля OBS «{main_profile}» (obs.main_profile) нет — пишется в другом профиле."
+        ));
+    }
+    if current != audio_profile {
+        return pick;
+    }
+    match profiles.iter().find(|p| p.as_str() != audio_profile) {
+        Some(p) => pick.switch_to = Some(p.clone()),
+        None => add_warning(
+            &mut pick.warning,
+            format!(
+                "В OBS есть только профиль «{audio_profile}» (только звук) — видео не запишется. \
+                 Создайте обычный профиль и настройте его: callscribe obs-setup."
+            ),
+        ),
+    }
+    pick
+}
+
+fn add_warning(slot: &mut Option<String>, msg: String) {
+    match slot {
+        Some(w) => {
+            w.push(' ');
+            w.push_str(&msg);
+        }
+        None => *slot = Some(msg),
+    }
 }
 
 /// Что изменил `start_recording` — по этому `restore` возвращает всё назад.
@@ -435,6 +493,22 @@ impl ObsClient {
                     }
                 }
                 RecordMode::Screen => {
+                    // The audio-only profile has no video output: leave it first.
+                    let profiles = c.profiles().list().await.context("GetProfileList")?;
+                    let pick = pick_screen_profile(
+                        &profiles.current,
+                        &profiles.profiles,
+                        &cfg.audio_profile,
+                        &cfg.main_profile,
+                    );
+                    if let Some(target) = &pick.switch_to {
+                        self.switch_profile(target, false).await?;
+                        // Being stuck in the audio profile is not a state worth restoring.
+                        if profiles.current != cfg.audio_profile {
+                            st.prev_profile = Some(profiles.current.clone());
+                        }
+                    }
+                    st.warning = pick.warning;
                     let name = usize::try_from(screen)
                         .ok()
                         .and_then(|n| n.checked_sub(1))
@@ -452,18 +526,24 @@ impl ObsClient {
                                 Ok(()) => st.prev_scene = Some(current),
                                 Err(e) => {
                                     tracing::warn!("сцена OBS «{name}»: {e}");
-                                    st.warning = Some(format!(
-                                        "Сцены OBS «{name}» нет — пишется текущая сцена «{current}». \
-                                         Настройте OBS: callscribe obs-setup."
-                                    ));
+                                    add_warning(
+                                        &mut st.warning,
+                                        format!(
+                                            "Сцены OBS «{name}» нет — пишется текущая сцена «{current}». \
+                                             Настройте OBS: callscribe obs-setup."
+                                        ),
+                                    );
                                 }
                             }
                         }
                         Some(_) => {}
                         None => {
-                            st.warning = Some(format!(
-                                "Для экрана {screen} не задана сцена OBS (obs.screen_scenes) — пишется текущая сцена «{current}»."
-                            ));
+                            add_warning(
+                                &mut st.warning,
+                                format!(
+                                    "Для экрана {screen} не задана сцена OBS (obs.screen_scenes) — пишется текущая сцена «{current}»."
+                                ),
+                            );
                         }
                     }
                 }
@@ -497,7 +577,41 @@ impl ObsClient {
             }
         }
         c.recording().start().await.context("StartRecord")?;
+        // StartRecord answers before the output starts; OBS may still refuse it
+        // (e.g. "bad output path") and only say so in its own log.
+        if let Err(e) = self.wait_record_active(RECORD_START_WAIT).await {
+            let dir = if cfg.override_record_dir {
+                format!(" в «{}»", record_dir.display())
+            } else {
+                String::new()
+            };
+            return Err(e.context(format!(
+                "OBS не начал запись{dir}: вероятно, папка записи недоступна (подробности — в логе OBS)"
+            )));
+        }
         Ok(())
+    }
+
+    /// Ждать, пока вывод записи станет активным.
+    async fn wait_record_active(&self, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let active = self
+                .inner
+                .client
+                .recording()
+                .status()
+                .await
+                .context("GetRecordStatus")?
+                .active;
+            if active {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!("вывод записи не стал активным за {} с", timeout.as_secs());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Стоп записи (F-23): путь файла из ответа `StopRecord`, иначе из события
@@ -923,6 +1037,53 @@ async fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn screen_profile_stays_in_video_profile() {
+        let all = names(&["Untitled", "Call – Audio"]);
+        let p = pick_screen_profile("Untitled", &all, "Call – Audio", "");
+        assert_eq!(p, ScreenProfilePick::default());
+    }
+
+    #[test]
+    fn screen_profile_leaves_audio_profile() {
+        let all = names(&["Call – Audio", "Untitled"]);
+        let p = pick_screen_profile("Call – Audio", &all, "Call – Audio", "");
+        assert_eq!(p.switch_to.as_deref(), Some("Untitled"));
+        assert!(p.warning.is_none());
+    }
+
+    #[test]
+    fn screen_profile_only_audio_warns() {
+        let all = names(&["Call – Audio"]);
+        let p = pick_screen_profile("Call – Audio", &all, "Call – Audio", "");
+        assert!(p.switch_to.is_none());
+        assert!(p.warning.unwrap().contains("видео не запишется"));
+    }
+
+    #[test]
+    fn screen_profile_uses_main_profile() {
+        let all = names(&["Call – Audio", "Untitled", "Main"]);
+        let p = pick_screen_profile("Untitled", &all, "Call – Audio", "Main");
+        assert_eq!(p.switch_to.as_deref(), Some("Main"));
+        let p = pick_screen_profile("Main", &all, "Call – Audio", "Main");
+        assert_eq!(p, ScreenProfilePick::default());
+    }
+
+    #[test]
+    fn screen_profile_missing_main_falls_back() {
+        let all = names(&["Call – Audio", "Untitled"]);
+        let p = pick_screen_profile("Call – Audio", &all, "Call – Audio", "Main");
+        assert_eq!(p.switch_to.as_deref(), Some("Untitled"));
+        assert!(p.warning.unwrap().contains("obs.main_profile"));
+        let p = pick_screen_profile("Untitled", &all, "Call – Audio", "Main");
+        assert!(p.switch_to.is_none());
+        assert!(p.warning.is_some());
+    }
 
     fn ws(auth: bool, pw: &str) -> Option<WsConfig> {
         Some(WsConfig {

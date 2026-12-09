@@ -505,8 +505,33 @@ impl Controller {
     async fn start_recording(&mut self, session: Session) {
         // F-85: free space.
         let calls = self.cfg.calls_dir();
+        if calls != self.cfg.configured_calls_dir() {
+            self.error(
+                "Запись идёт в запасную папку",
+                &format!(
+                    "Папка {} недоступна — запись идёт в {}.",
+                    self.cfg.configured_calls_dir().display(),
+                    calls.display()
+                ),
+                &[("open_calls", "Открыть папку")],
+            );
+        }
         let incoming = calls.join(".incoming");
-        let _ = std::fs::create_dir_all(&incoming);
+        if let Err(e) = std::fs::create_dir_all(&incoming)
+            && self.cfg.obs.override_record_dir
+        {
+            tracing::error!("папка записи {}: {e}", incoming.display());
+            self.error(
+                "Не удалось начать запись",
+                &format!(
+                    "Папка записи {} недоступна: {e}. Проверьте general.calls_dir.",
+                    incoming.display()
+                ),
+                &[("logs", "Открыть логи")],
+            );
+            self.sm.state = State::Suppressed;
+            return;
+        }
         if let Ok(b) = callscribe_platform::free_space_bytes(&calls) {
             let gb = b as f64 / 1e9;
             if gb < self.cfg.storage.min_free_gb {
@@ -1356,6 +1381,7 @@ impl Controller {
                 self.overlays.close(label);
                 match a {
                     "logs" => open_path(&self.paths.logs_dir()),
+                    "open_calls" => open_path(&self.cfg.calls_dir()),
                     "retry_obs" => {
                         let _ = callscribe_obs::launch_obs(&self.cfg.obs);
                     }
@@ -1467,7 +1493,8 @@ impl Controller {
         let title = m.suggested_title.clone();
         let has_summary = dir.join("summary.md").is_file();
         let height = Self::done_height(title.as_deref().unwrap_or(""), has_summary);
-        self.overlays.show(
+        // Focusable: "Изменить" opens a text field (it was unreachable for typing).
+        self.overlays.show_focusable(
             &label,
             "done",
             json!({
@@ -1476,7 +1503,6 @@ impl Controller {
                 "hasSummary": has_summary
             }),
             (400.0, height),
-            false,
         );
         self.done.insert(
             label,

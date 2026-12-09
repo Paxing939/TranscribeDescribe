@@ -1,13 +1,19 @@
 <script lang="ts">
   import type { DoneData } from '../lib/types';
-  import { action } from '../lib/api';
+  import { action, inTauri } from '../lib/api';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { secsLeft } from '../lib/clock.svelte';
   let { data }: { data: DoneData } = $props();
   let editing = $state(false);
   let draft = $state('');
   const mins = $derived(data.autoApplyMs ? Math.max(1, Math.ceil(secsLeft(data.autoApplyMs) / 60)) : 0);
   const save = () => action('edit', { title: draft.trim() });
-  function startEdit() { draft = data.title ?? ''; editing = true; }
+  async function startEdit() {
+    draft = data.title ?? '';
+    editing = true;
+    // The card opens without stealing focus; take it so typing reaches the field.
+    if (inTauri) await getCurrentWindow().setFocus().catch(() => {});
+  }
   function focusEl(el: HTMLInputElement) { el.focus(); el.select(); }
   function onkey(e: KeyboardEvent) {
     if (e.key === 'Escape') { if (editing) editing = false; else action('dismiss'); }

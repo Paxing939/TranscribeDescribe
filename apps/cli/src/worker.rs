@@ -280,6 +280,13 @@ impl Worker {
             meta.files.video = Some(dest.file_name().unwrap().to_string_lossy().to_string());
         }
         meta.source_file = None;
+        if meta.record_mode.as_deref() == Some("screen") && !probe.has_video {
+            meta.warnings.push(
+                "запись экрана без видео: OBS писал в профиле «только звук» \
+                 (проверьте профиль OBS или obs.main_profile)"
+                    .into(),
+            );
+        }
 
         // Audio stream layout (F-53, §5.3 table).
         let n = probe.audio.len() as u32;

@@ -1,5 +1,5 @@
 [general]
-calls_dir = "~/Videos/Calls"        # корень хранения звонков; ~ — папка пользователя
+calls_dir = "~/Videos/Calls"        # корень хранения звонков; ~ — папка пользователя; недоступна — Documents/calls
 user_name = "Илья"                  # подпись для «Я» в саммари
 language = "ru"                     # язык звонков: ru | en | auto
 autostart = true
@@ -104,6 +104,7 @@ launch_if_not_running = true
 launch_args = ["--minimize-to-tray", "--disable-shutdown-check"]
 screen_scenes = ["Call – Экран 1", "Call – Экран 2"]   # сцена на монитор, в каждой «Захват экрана» (F-28)
 audio_profile = "Call – Audio"      # профиль «только звук»: Custom FFmpeg → MKA, дорожки 1–3 (§14)
+main_profile = ""                   # профиль для записи экрана; "" — текущий, а если это audio_profile, то первый другой
 default_record_mode = "audio"       # audio | screen — для mode = "auto" и как выбор по умолчанию в оверлее
 default_screen = 1
 override_record_dir = true          # писать в <calls_dir>/.incoming, потом вернуть исходную папку

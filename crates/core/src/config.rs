@@ -123,6 +123,8 @@ pub struct Obs {
     pub launch_args: Vec<String>,
     pub screen_scenes: Vec<String>,
     pub audio_profile: String,
+    /// Profile for screen recording; empty means "any profile except `audio_profile`".
+    pub main_profile: String,
     pub default_record_mode: RecordMode,
     pub default_screen: u32,
     pub override_record_dir: bool,
@@ -484,9 +486,21 @@ impl Config {
         Ok(())
     }
 
-    /// `general.calls_dir` with `~` expanded.
-    pub fn calls_dir(&self) -> PathBuf {
+    /// `general.calls_dir` with `~` expanded, exactly as configured.
+    pub fn configured_calls_dir(&self) -> PathBuf {
         expand_home(&self.general.calls_dir)
+    }
+
+    /// Where calls go: `general.calls_dir`, or `Documents/calls` when that
+    /// folder cannot be created (missing drive, no access), so a recording
+    /// always has somewhere to land. Creates the folder it returns.
+    pub fn calls_dir(&self) -> PathBuf {
+        resolve_calls_dir(self.configured_calls_dir(), fallback_calls_dir())
+    }
+
+    /// `calls_dir` is not the configured folder.
+    pub fn calls_dir_is_fallback(&self) -> bool {
+        self.calls_dir() != self.configured_calls_dir()
     }
 
     pub fn models_dir(&self, paths: &AppPaths) -> PathBuf {
@@ -500,6 +514,39 @@ impl Config {
     pub fn prompts_dir(&self) -> Option<PathBuf> {
         self.llm.prompts_dir.as_deref().map(expand_home)
     }
+}
+
+/// Reserve folder for calls: `Documents/calls`.
+pub fn fallback_calls_dir() -> Option<PathBuf> {
+    directories::UserDirs::new().and_then(|u| u.document_dir().map(|d| d.join("calls")))
+}
+
+fn resolve_calls_dir(main: PathBuf, fallback: Option<PathBuf>) -> PathBuf {
+    let main_err = match std::fs::create_dir_all(&main) {
+        Ok(()) => return main,
+        Err(e) => e,
+    };
+    let Some(fb) = fallback.filter(|f| *f != main) else {
+        return main;
+    };
+    if let Err(e) = std::fs::create_dir_all(&fb) {
+        tracing::error!(
+            "папки звонков недоступны: {} ({main_err}), {} ({e})",
+            main.display(),
+            fb.display()
+        );
+        return main;
+    }
+    // Warn once per process: this runs on every lookup.
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "папка звонков {} недоступна ({main_err}), пишу в {}",
+            main.display(),
+            fb.display()
+        );
+    }
+    fb
 }
 
 pub fn expand_home(p: &str) -> PathBuf {
@@ -537,6 +584,29 @@ fn merge_tables(base: &mut toml::Table, over: toml::Table) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calls_dir_uses_main_when_available() {
+        let t = tempfile::tempdir().unwrap();
+        let main = t.path().join("main");
+        let fb = t.path().join("fb");
+        assert_eq!(resolve_calls_dir(main.clone(), Some(fb.clone())), main);
+        assert!(main.is_dir());
+        assert!(!fb.exists());
+    }
+
+    #[test]
+    fn calls_dir_falls_back_when_main_unavailable() {
+        let t = tempfile::tempdir().unwrap();
+        // A folder under a regular file can never be created.
+        let file = t.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let main = file.join("calls");
+        let fb = t.path().join("fb");
+        assert_eq!(resolve_calls_dir(main.clone(), Some(fb.clone())), fb);
+        assert!(fb.is_dir());
+        assert_eq!(resolve_calls_dir(main.clone(), None), main);
+    }
 
     #[test]
     fn default_config_parses() {
