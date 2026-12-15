@@ -1548,6 +1548,27 @@ impl Controller {
             }
             "open_summary" => open_path(&dir.join("summary.md")),
             "open_folder" => open_path(&dir),
+            "delete" => {
+                // The card already asked "Да / Нет"; this is the confirmed delete.
+                self.overlays.close(label);
+                self.done.remove(label);
+                let id = Meta::load(&dir).ok().map(|m| m.id);
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => {
+                        tracing::info!("звонок удалён: {}", dir.display());
+                        if let Some(id) = id
+                            && let Err(e) = self.db.delete_call(&id)
+                        {
+                            tracing::warn!("удаление из базы: {e:#}");
+                        }
+                    }
+                    Err(e) => self.error(
+                        "Не удалось удалить звонок",
+                        &format!("{}: {e}", dir.display()),
+                        &[("open_calls", "Открыть папку звонков")],
+                    ),
+                }
+            }
             "dismiss" => self.overlays.close(label),
             _ => {}
         }
@@ -1632,11 +1653,12 @@ impl Controller {
     }
 
     /// "Done" card height (Done.svelte): the title wraps at ~40 characters per line at 400 px,
-    /// and with "Открыть саммари" the four buttons take two rows. Fits both the view and the edit mode.
-    fn done_height(title: &str, has_summary: bool) -> f64 {
+    /// and the buttons (with "Удалить", and "Открыть саммари" if any) take two rows.
+    /// Fits the view, the edit mode and the delete confirmation.
+    fn done_height(title: &str, _has_summary: bool) -> f64 {
         let chars = "Готово: „“".chars().count() + title.chars().count();
         let title_lines = (chars.div_ceil(40)).clamp(1, 4) as f64;
-        let rows = if has_summary { 2.0 } else { 1.0 };
+        let rows = 2.0;
         // padding + border 26, title 20/line, gaps 8, button row 28 (+6 between rows), hint 17.
         let view = 26.0 + 20.0 * title_lines + 8.0 + 28.0 * rows + 6.0 * (rows - 1.0) + 8.0 + 17.0;
         // label 17, input 30, buttons 28.
