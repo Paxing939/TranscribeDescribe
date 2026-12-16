@@ -5,13 +5,14 @@
   import Countdown from '../lib/Countdown.svelte';
   let { data }: { data: NamingData } = $props();
   let title = $state('');
+  let confirming = $state(false);
   // Sent on every change, so it also applies on «Пропустить» and when the dialog times out (D-012).
   let summarizer = $state('');
   $effect(() => { summarizer = data.summarizer ?? ''; });
   const left = $derived(secsLeft(data.deadlineMs));
   const submit = () => action('submit', { title: title.trim() });
   function onkey(e: KeyboardEvent) {
-    if (e.key === 'Escape') action('skip');
+    if (e.key === 'Escape') { if (confirming) confirming = false; else action('skip'); }
     else if (e.key === 'Enter' && (e.target as HTMLElement)?.tagName === 'INPUT' && (e.target as HTMLInputElement).type === 'text') submit();
   }
   function focusEl(el: HTMLInputElement) { el.focus(); }
@@ -19,6 +20,16 @@
 
 <svelte:window onkeydown={onkey} />
 <div class="card">
+  {#if confirming}
+  <p class="title">Удалить запись?</p>
+  <div class="sub" style="white-space:normal">Файл записи будет удалён без расшифровки и саммари. Без ответа запись сохранится.</div>
+  <div class="row">
+    <button class="danger solid" onclick={() => action('delete')}>Да</button>
+    <button onclick={() => (confirming = false)}>Нет</button>
+    <span class="spacer"></span>
+    <span class="sub">{left} с</span>
+  </div>
+  {:else}
   <label class="title" for="name">Запись сохранена. Название (необязательно):</label>
   <input id="name" type="text" bind:value={title} use:focusEl autocomplete="off" />
   {#if data.summarizers?.length}
@@ -35,9 +46,11 @@
   <div class="row">
     <button class="primary" onclick={submit}>Сохранить</button>
     <button onclick={() => action('skip')}>Пропустить</button>
+    <button class="danger" onclick={() => (confirming = true)}>Удалить</button>
     <span class="spacer"></span>
     <span class="sub">{left} с</span>
   </div>
+  {/if}
   <Countdown deadlineMs={data.deadlineMs} />
 </div>
 

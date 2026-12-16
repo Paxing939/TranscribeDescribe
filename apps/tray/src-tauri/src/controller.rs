@@ -1360,6 +1360,22 @@ impl Controller {
                 self.overlays.close("naming");
                 self.finalize_pending(None);
             }
+            ("naming", "delete") => {
+                // The dialog already asked "Да / Нет"; nothing is queued yet, only the file exists.
+                self.overlays.close("naming");
+                if let Some(p) = self.pending.take() {
+                    tokio::task::spawn_blocking(move || {
+                        let _ =
+                            callscribe_media::wait_until_released(&p.file, Duration::from_secs(120));
+                        match std::fs::remove_file(&p.file) {
+                            Ok(()) => tracing::info!("запись удалена: {}", p.file.display()),
+                            Err(e) => {
+                                tracing::error!("удаление записи {}: {e}", p.file.display())
+                            }
+                        }
+                    });
+                }
+            }
             ("short", "delete") => {
                 self.overlays.close("short");
                 self.pending_short = None;
